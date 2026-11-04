@@ -15,8 +15,7 @@
 
 <!-- Firebase (compat) -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-app-compat.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-firestore-compat.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-storage-compat.min.js"></script><!-- SheetJS لتصدير Excel -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-firestore-compat.min.js"></script><!-- SheetJS لتصدير Excel -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <!-- لتصدير سجل التشيك ليست كصورة/PDF -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
@@ -421,12 +420,10 @@ const firebaseConfig = {
 };
 
 let db = null;
-let storage = null;
 const isConfigured = firebaseConfig.apiKey !== "REPLACE_ME";
 if (isConfigured) {
   firebase.initializeApp(firebaseConfig);
   db = firebase.firestore();
-  storage = firebase.storage();
 }
 
 /* ================= تنبيه المشاكل (طريقة أبسط - من غير Cloud Functions) =================
@@ -798,8 +795,7 @@ async function renderChecklistFillItems(typeId){
   const items = await fetchChecklistItems(typeId);
   const existing = await findExistingChecklistSubmission(typeId, date);
   window._clExistingSubmissionId = existing ? existing.id : null;
-  // تصفير أي صور مختارة من رندر سابق (مش مرفوعة لسه) عشان ما تتخلطش مع التاريخ/البنود الجديدة
-  Object.values(window._clPendingPhotos||{}).forEach(p=>{ if(p && p.previewUrl) URL.revokeObjectURL(p.previewUrl); });
+  // تصفير أي صور مختارة من رندر سابق (مش محفوظة لسه) عشان ما تتخلطش مع التاريخ/البنود الجديدة
   window._clPendingPhotos = {};
 
   const box = $('clDupNotice');
@@ -853,8 +849,8 @@ async function renderChecklistFillItems(typeId){
 }
 // بيبني الـ HTML الخاص بزرار/معاينة إرفاق الصورة لبند معيّن — بيُستخدم عند أول رندر وبعد اختيار صورة جديدة
 function clPhotoRowInnerHtml(itemId, existingUrl, required){
-  const pending = (window._clPendingPhotos||{})[itemId];
-  const previewSrc = pending ? pending.previewUrl : (existingUrl || '');
+  const pendingDataUrl = (window._clPendingPhotos||{})[itemId];
+  const previewSrc = pendingDataUrl || (existingUrl || '');
   return `
     <input type="file" accept="image/*" id="clPhotoInput_${itemId}" style="display:none" onchange="onClPhotoSelected('${itemId}', this)">
     ${previewSrc ? `<img src="${previewSrc}" class="cl-photo-thumb" onclick="window.open(this.src,'_blank')">` : ''}
@@ -862,23 +858,21 @@ function clPhotoRowInnerHtml(itemId, existingUrl, required){
     ${required && !previewSrc ? `<span style="color:var(--bad);font-size:.75rem;">* الصورة مطلوبة لهذا البند</span>` : ''}
   `;
 }
-// لما المستخدم يختار صورة من الكاميرا/المعرض: بيضغطها (resize + jpeg) ويعرض معاينة فورية، والرفع الفعلي لـ Firebase Storage بيحصل عند الحفظ
+// لما المستخدم يختار صورة من الكاميرا/المعرض: بيضغطها (resize + jpeg) ويحوّلها لـ base64 ويعرض معاينة فورية.
+// الصورة بتتخزّن كنص base64 جوه نفس مستند التسجيل في Firestore (مفيش Firebase Storage هنا، عشان الخطة المجانية Spark)
 function onClPhotoSelected(itemId, inputEl){
   const file = inputEl.files && inputEl.files[0];
   if(!file) return;
-  compressImageFile(file, 1280, 0.72).then(blob=>{
+  compressImageFile(file, 900, 0.6).then(dataUrl=>{
     window._clPendingPhotos = window._clPendingPhotos || {};
-    const prev = window._clPendingPhotos[itemId];
-    if(prev && prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
-    const previewUrl = URL.createObjectURL(blob);
-    window._clPendingPhotos[itemId] = {blob, previewUrl};
+    window._clPendingPhotos[itemId] = dataUrl;
     const row = document.querySelector(`.checklist-item-row[data-id="${itemId}"]`);
     const required = row && row.dataset.requiresPhoto === '1';
     const box = $('clPhotoRow_'+itemId);
     if(box) box.innerHTML = clPhotoRowInnerHtml(itemId, row?row.dataset.photoUrl:'', required);
   }).catch(err=>{ console.error(err); alert('حصل خطأ أثناء تحميل الصورة، حاول تاني'); });
 }
-// تصغير/ضغط الصورة في المتصفح قبل الرفع (أسرع وأوفر في المساحة)
+// تصغير/ضغط الصورة في المتصفح وتحويلها لنص base64 (image/jpeg) قبل حفظها جوه مستند Firestore
 function compressImageFile(file, maxDim, quality){
   return new Promise((resolve, reject)=>{
     const reader = new FileReader();
@@ -893,7 +887,9 @@ function compressImageFile(file, maxDim, quality){
         const canvas = document.createElement('canvas');
         canvas.width = w; canvas.height = h;
         canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-        canvas.toBlob(blob=> blob ? resolve(blob) : reject(new Error('toBlob failed')), 'image/jpeg', quality);
+        try{
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        }catch(e){ reject(e); }
       };
       img.onerror = reject;
       img.src = reader.result;
@@ -942,18 +938,11 @@ async function submitChecklist(typeId){
   const btn = $('clSubmitBtn');
   if(btn){ btn.disabled = true; btn.textContent = 'جارِ الحفظ...'; }
   try{
-    const items = [];
-    for(const row of rows){
+    const items = rows.map(row=>{
       const itemId = row.dataset.id;
-      let photoUrl = row.dataset.photoUrl || null;
       const pending = (window._clPendingPhotos||{})[itemId];
-      if(pending){
-        const path = `checklistPhotos/${typeId}/${date}/${itemId}_${Date.now()}.jpg`;
-        const ref = storage.ref().child(path);
-        await ref.put(pending.blob, {contentType:'image/jpeg'});
-        photoUrl = await ref.getDownloadURL();
-      }
-      items.push({
+      const photoUrl = pending || row.dataset.photoUrl || null;
+      return {
         text: row.querySelector('.txt').textContent,
         status: row.querySelector('.toggle-group').dataset.value || 'unset',
         note: row.querySelector('.item-note').value.trim(),
@@ -961,10 +950,18 @@ async function submitChecklist(typeId){
         checkedAt: row.dataset.checkedAt || null,
         checkedBy: row.dataset.checkedBy || null,
         photoUrl: photoUrl || null
-      });
-    }
+      };
+    });
     const doneCount = items.filter(i=>i.status && i.status!=='unset').length;
     if(doneCount===0){ err.textContent = 'حدد حالة بند واحد على الأقل قبل الحفظ'; if(btn){ btn.disabled=false; btn.textContent='حفظ التقدّم'; } return; }
+    // الصور متخزّنة كنص base64 جوه نفس المستند (مفيش Firebase Storage) — Firestore بيرفض أي مستند أكبر من 1MB،
+    // فبنتحقق تقريبيًا الأول عشان نطلع رسالة واضحة بدل ما Firestore يرفض الحفظ فجأة
+    const approxSize = JSON.stringify(items).length;
+    if(approxSize > 900000){
+      err.textContent = 'إجمالي الصور المرفقة كبير جدًا على الحفظ دفعة واحدة. قلل عدد الصور في نفس الحفظة، أو احفظ التقدّم على مرتين';
+      if(btn){ btn.disabled=false; btn.textContent='حفظ التقدّم'; }
+      return;
+    }
     const payload = {
       type: typeId, date,
       items, generalNotes: $('clGeneralNotes').value.trim(),
@@ -984,7 +981,9 @@ async function submitChecklist(typeId){
     setTimeout(()=> renderChecklistFillItems(typeId), 1200);
   }catch(e){
     console.error(e);
-    err.textContent = 'حصل خطأ أثناء رفع الصورة أو الحفظ، حاول تاني';
+    err.textContent = /longer than|exceeds the maximum|too large/i.test(e && e.message || '')
+      ? 'حجم البيانات (الصور) أكبر من المسموح به للحفظ دفعة واحدة. قلل عدد الصور في نفس الحفظة وحاول تاني'
+      : 'حصل خطأ أثناء الحفظ، حاول تاني';
     if(btn){ btn.disabled = false; btn.textContent = 'حفظ التقدّم'; }
   }
 }

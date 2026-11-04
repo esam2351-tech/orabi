@@ -15,7 +15,8 @@
 
 <!-- Firebase (compat) -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-app-compat.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-firestore-compat.min.js"></script><!-- SheetJS لتصدير Excel -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-firestore-compat.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/firebase/10.12.2/firebase-storage-compat.min.js"></script><!-- SheetJS لتصدير Excel -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <!-- لتصدير سجل التشيك ليست كصورة/PDF -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
@@ -153,6 +154,8 @@
     background:var(--brand-light); color:var(--brand-dark); margin-inline-end:6px;
   }
   .cl-meta{font-size:.76rem; color:var(--muted); margin-top:-2px;}
+  .cl-photo-row{display:flex; align-items:center; gap:10px; flex-wrap:wrap;}
+  .cl-photo-thumb{width:52px; height:52px; border-radius:8px; object-fit:cover; cursor:pointer; border:1px solid var(--border);}
 
   .manage-list li{
     display:flex; align-items:center; gap:10px; padding:8px 6px; border-bottom:1px solid var(--border);
@@ -331,25 +334,69 @@
 /* ============================================================
    إعدادات ثابتة
    ============================================================ */
-const PERMISSIONS_META = [
-  {key:'morningManagerChecklist', label:'Morning Manager Checklist'},
-  {key:'eveningManagerChecklist', label:'Evening Manager Checklist'},
-  {key:'morningCleaningChecklist',label:'Opening Checklist'},
-  {key:'eveningCleaningChecklist',label:'Closing Checklist'},
-  {key:'customerComplaints',      label:'Customer Complaints'}
-];
-
-const CHECKLIST_TYPES = [
+// الأنواع الأساسية (القديمة) — لازم تفضل بنفس الـ id ده عشان بيانات التسجيلات القديمة تفضل مربوطة صحيح
+const LEGACY_CHECKLIST_TYPES = [
   {id:'morningManager',  label:'Morning Manager Checklist', icon:'🌅', permission:'morningManagerChecklist', category:'manager', shiftLabel:'صباحي'},
   {id:'eveningManager',  label:'Evening Manager Checklist', icon:'🌆', permission:'eveningManagerChecklist', category:'manager', shiftLabel:'مسائي'},
   {id:'morningCleaning', label:'Opening Checklist', icon:'🔓', permission:'morningCleaningChecklist', category:'cleaning', shiftLabel:'صباحي'},
   {id:'eveningCleaning', label:'Closing Checklist', icon:'🔒', permission:'eveningCleaningChecklist', category:'cleaning', shiftLabel:'مسائي'}
 ];
-
-const CHECKLIST_CATEGORIES = [
+const LEGACY_CHECKLIST_CATEGORIES = [
   {id:'manager',  label:'Manager Checklist Log', icon:'📊'},
   {id:'cleaning', label:'Checklist Log', icon:'📋'}
 ];
+// صلاحيات ثابتة مش مرتبطة بأنواع التشيك ليست
+const FIXED_PERMISSIONS_META = [
+  {key:'customerComplaints', label:'Customer Complaints'}
+];
+
+// دول بيتحمّلوا/يتحدّثوا من Firestore (collection: checklistTypes) عن طريق loadChecklistTypesCache()
+// وبيبدأوا بالقيم الأساسية لحد ما يتحمّلوا فعليًا بعد تسجيل الدخول
+let CHECKLIST_TYPES = LEGACY_CHECKLIST_TYPES.slice();
+let CHECKLIST_CATEGORIES = LEGACY_CHECKLIST_CATEGORIES.slice();
+let PERMISSIONS_META = FIXED_PERMISSIONS_META.concat(LEGACY_CHECKLIST_TYPES.map(t=>({key:t.permission, label:t.label})));
+
+// بيحمّل أنواع التشيك ليست من Firestore، وأول مرة بيزرع الأنواع الأساسية بنفس الـ id القديم
+// عشان بيانات البنود والتسجيلات القديمة تفضل شغالة من غير أي تعديل يدوي
+async function loadChecklistTypesCache(){
+  try{
+    const snap = await db.collection('checklistTypes').get();
+    if(snap.empty){
+      const batch = db.batch();
+      LEGACY_CHECKLIST_TYPES.forEach((t,idx)=>{
+        batch.set(db.collection('checklistTypes').doc(t.id), {
+          label:t.label, icon:t.icon, permission:t.permission, category:t.category,
+          shiftLabel:t.shiftLabel, order:idx, legacy:true, active:true
+        });
+      });
+      await batch.commit();
+      return loadChecklistTypesCache();
+    }
+    const docs = snap.docs.map(d=>({id:d.id, ...d.data()}))
+      .filter(d=>d.active !== false)
+      .sort((a,b)=>(a.order||0)-(b.order||0));
+    CHECKLIST_TYPES = docs.map(d=>({
+      id: d.id,
+      label: d.label,
+      icon: d.icon || '📋',
+      permission: d.permission || ('checklist_'+d.id),
+      category: d.category || d.id,
+      shiftLabel: d.shiftLabel || d.label,
+      legacy: !!d.legacy,
+      order: d.order || 0
+    }));
+    const seenCat = {};
+    LEGACY_CHECKLIST_CATEGORIES.forEach(c=> seenCat[c.id]=true);
+    const customCats = [];
+    CHECKLIST_TYPES.forEach(t=>{
+      if(!seenCat[t.category]){ seenCat[t.category]=true; customCats.push({id:t.category, label:t.label, icon:t.icon}); }
+    });
+    CHECKLIST_CATEGORIES = [...LEGACY_CHECKLIST_CATEGORIES, ...customCats];
+    PERMISSIONS_META = FIXED_PERMISSIONS_META.concat(CHECKLIST_TYPES.map(t=>({key:t.permission, label:t.label})));
+  }catch(e){
+    console.error('loadChecklistTypesCache failed', e);
+  }
+}
 
 // تصنيف وقت تنفيذ البند (اختياري) — بيظهر كـ badge جنب البند
 const ITEM_PHASES = [
@@ -374,10 +421,12 @@ const firebaseConfig = {
 };
 
 let db = null;
+let storage = null;
 const isConfigured = firebaseConfig.apiKey !== "REPLACE_ME";
 if (isConfigured) {
   firebase.initializeApp(firebaseConfig);
   db = firebase.firestore();
+  storage = firebase.storage();
 }
 
 /* ================= تنبيه المشاكل (طريقة أبسط - من غير Cloud Functions) =================
@@ -640,6 +689,7 @@ async function doLogin(){
     const hash = await sha256(password);
     if(hash !== data.passwordHash){ err.textContent = 'بيانات الدخول غير صحيحة'; return; }
     state.user = {id:doc.id, username:data.username, role:data.role, permissions:data.permissions||{}};
+    await loadChecklistTypesCache();
     goHome();
     startProblemWatcher();
   }catch(e){
@@ -748,6 +798,9 @@ async function renderChecklistFillItems(typeId){
   const items = await fetchChecklistItems(typeId);
   const existing = await findExistingChecklistSubmission(typeId, date);
   window._clExistingSubmissionId = existing ? existing.id : null;
+  // تصفير أي صور مختارة من رندر سابق (مش مرفوعة لسه) عشان ما تتخلطش مع التاريخ/البنود الجديدة
+  Object.values(window._clPendingPhotos||{}).forEach(p=>{ if(p && p.previewUrl) URL.revokeObjectURL(p.previewUrl); });
+  window._clPendingPhotos = {};
 
   const box = $('clDupNotice');
   if(box){
@@ -771,8 +824,9 @@ async function renderChecklistFillItems(typeId){
         const saved = savedByText[it.text];
         const status = saved ? (saved.status || '') : '';
         const metaText = (saved && saved.checkedBy) ? `${status==='bad'?'✘':'✔'} ${escapeHtml(saved.checkedBy)} — ${saved.checkedAt ? escapeHtml(new Date(saved.checkedAt).toLocaleTimeString('ar-EG',{hour:'2-digit',minute:'2-digit'})) : ''}` : '';
+        const photoUrl = saved && saved.photoUrl ? saved.photoUrl : '';
         return `
-        <div class="checklist-item-row" data-id="${it.id}" data-phase="${escapeHtml(it.phase||'')}" data-checked-at="${saved&&saved.checkedAt?escapeHtml(saved.checkedAt):''}" data-checked-by="${saved&&saved.checkedBy?escapeHtml(saved.checkedBy):''}">
+        <div class="checklist-item-row" data-id="${it.id}" data-phase="${escapeHtml(it.phase||'')}" data-requires-photo="${it.requiresPhoto?'1':'0'}" data-photo-url="${escapeHtml(photoUrl)}" data-checked-at="${saved&&saved.checkedAt?escapeHtml(saved.checkedAt):''}" data-checked-by="${saved&&saved.checkedBy?escapeHtml(saved.checkedBy):''}">
           ${it.phase ? `<span class="phase-badge">${escapeHtml(phaseLabel(it.phase))}</span>` : ''}
           <span class="txt">${escapeHtml(it.text)}</span>
           <div class="cl-controls">
@@ -782,6 +836,7 @@ async function renderChecklistFillItems(typeId){
             </div>
             <input type="text" class="item-note" placeholder="ملاحظة (اختياري)" value="${saved&&saved.note?escapeHtml(saved.note):''}">
           </div>
+          <div class="cl-photo-row" id="clPhotoRow_${it.id}">${clPhotoRowInnerHtml(it.id, photoUrl, !!it.requiresPhoto)}</div>
           <div class="cl-meta">${metaText}</div>
         </div>
       `;}).join('') : `<div class="empty-state">لا توجد بنود مضافة لهذا التشيك ليست بعد — أضِفها من الإعدادات</div>`}
@@ -792,9 +847,60 @@ async function renderChecklistFillItems(typeId){
       <textarea id="clGeneralNotes">${existing && existing.generalNotes ? escapeHtml(existing.generalNotes) : ''}</textarea>
       <div class="error-msg" id="clError"></div>
       <div class="ok-msg" id="clOk"></div>
-      <div class="btn-row"><button onclick="submitChecklist('${typeId}')">حفظ التقدّم</button></div>
+      <div class="btn-row"><button id="clSubmitBtn" onclick="submitChecklist('${typeId}')">حفظ التقدّم</button></div>
     </div>` : ''}
   `;
+}
+// بيبني الـ HTML الخاص بزرار/معاينة إرفاق الصورة لبند معيّن — بيُستخدم عند أول رندر وبعد اختيار صورة جديدة
+function clPhotoRowInnerHtml(itemId, existingUrl, required){
+  const pending = (window._clPendingPhotos||{})[itemId];
+  const previewSrc = pending ? pending.previewUrl : (existingUrl || '');
+  return `
+    <input type="file" accept="image/*" id="clPhotoInput_${itemId}" style="display:none" onchange="onClPhotoSelected('${itemId}', this)">
+    ${previewSrc ? `<img src="${previewSrc}" class="cl-photo-thumb" onclick="window.open(this.src,'_blank')">` : ''}
+    <button type="button" class="small ghost" onclick="$('clPhotoInput_${itemId}').click()">📷 ${previewSrc ? 'تغيير الصورة' : 'إرفاق صورة'}</button>
+    ${required && !previewSrc ? `<span style="color:var(--bad);font-size:.75rem;">* الصورة مطلوبة لهذا البند</span>` : ''}
+  `;
+}
+// لما المستخدم يختار صورة من الكاميرا/المعرض: بيضغطها (resize + jpeg) ويعرض معاينة فورية، والرفع الفعلي لـ Firebase Storage بيحصل عند الحفظ
+function onClPhotoSelected(itemId, inputEl){
+  const file = inputEl.files && inputEl.files[0];
+  if(!file) return;
+  compressImageFile(file, 1280, 0.72).then(blob=>{
+    window._clPendingPhotos = window._clPendingPhotos || {};
+    const prev = window._clPendingPhotos[itemId];
+    if(prev && prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+    const previewUrl = URL.createObjectURL(blob);
+    window._clPendingPhotos[itemId] = {blob, previewUrl};
+    const row = document.querySelector(`.checklist-item-row[data-id="${itemId}"]`);
+    const required = row && row.dataset.requiresPhoto === '1';
+    const box = $('clPhotoRow_'+itemId);
+    if(box) box.innerHTML = clPhotoRowInnerHtml(itemId, row?row.dataset.photoUrl:'', required);
+  }).catch(err=>{ console.error(err); alert('حصل خطأ أثناء تحميل الصورة، حاول تاني'); });
+}
+// تصغير/ضغط الصورة في المتصفح قبل الرفع (أسرع وأوفر في المساحة)
+function compressImageFile(file, maxDim, quality){
+  return new Promise((resolve, reject)=>{
+    const reader = new FileReader();
+    reader.onload = ()=>{
+      const img = new Image();
+      img.onload = ()=>{
+        let w = img.width, h = img.height;
+        if(w > maxDim || h > maxDim){
+          if(w >= h){ h = Math.round(h * maxDim / w); w = maxDim; }
+          else { w = Math.round(w * maxDim / h); h = maxDim; }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+        canvas.toBlob(blob=> blob ? resolve(blob) : reject(new Error('toBlob failed')), 'image/jpeg', quality);
+      };
+      img.onerror = reject;
+      img.src = reader.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
 }
 function toggleClItem(btn, kind){
   const group = btn.parentElement;
@@ -817,34 +923,70 @@ function toggleClItem(btn, kind){
 async function submitChecklist(typeId){
   const date = $('clDate').value;
   const rows = Array.from(document.querySelectorAll('#clItemsCard .checklist-item-row'));
-  const items = rows.map(row=>({
-    text: row.querySelector('.txt').textContent,
-    status: row.querySelector('.toggle-group').dataset.value || 'unset',
-    note: row.querySelector('.item-note').value.trim(),
-    phase: row.dataset.phase || null,
-    checkedAt: row.dataset.checkedAt || null,
-    checkedBy: row.dataset.checkedBy || null
-  }));
-  const err = $('clError'); err.textContent='';
-  const doneCount = items.filter(i=>i.status && i.status!=='unset').length;
-  if(doneCount===0){ err.textContent = 'حدد حالة بند واحد على الأقل قبل الحفظ'; return; }
-  const payload = {
-    type: typeId, date,
-    items, generalNotes: $('clGeneralNotes').value.trim(),
-    submittedBy: state.user.username,
-    submittedAt: firebase.firestore.FieldValue.serverTimestamp()
-  };
-  if(window._clExistingSubmissionId){
-    await db.collection('checklistSubmissions').doc(window._clExistingSubmissionId).update(payload);
-  } else {
-    const ref = await db.collection('checklistSubmissions').add(payload);
-    window._clExistingSubmissionId = ref.id;
+  const err = $('clError'); err.textContent=''; $('clOk').textContent='';
+
+  // أي بند معلّم عليه حالة (تمام/في مشكلة) ومطلوب له صورة لازم يكون له صورة (جديدة أو محفوظة من قبل) قبل الحفظ
+  const missingPhotoRow = rows.find(row=>{
+    const status = row.querySelector('.toggle-group').dataset.value;
+    if(!status || status==='unset') return false;
+    if(row.dataset.requiresPhoto !== '1') return false;
+    const hasPending = (window._clPendingPhotos||{})[row.dataset.id];
+    const hasExisting = row.dataset.photoUrl;
+    return !hasPending && !hasExisting;
+  });
+  if(missingPhotoRow){
+    err.textContent = `من فضلك أرفق صورة للبند: ${missingPhotoRow.querySelector('.txt').textContent}`;
+    return;
   }
-  const isComplete = doneCount === items.length;
-  $('clOk').textContent = isComplete
-    ? 'تم حفظ التشيك ليست كامل بنجاح'
-    : `تم حفظ التقدّم (${doneCount} من ${items.length} بند) — تقدر تكمل الباقي بعدين النهارده`;
-  setTimeout(()=> renderChecklistFillItems(typeId), 1200);
+
+  const btn = $('clSubmitBtn');
+  if(btn){ btn.disabled = true; btn.textContent = 'جارِ الحفظ...'; }
+  try{
+    const items = [];
+    for(const row of rows){
+      const itemId = row.dataset.id;
+      let photoUrl = row.dataset.photoUrl || null;
+      const pending = (window._clPendingPhotos||{})[itemId];
+      if(pending){
+        const path = `checklistPhotos/${typeId}/${date}/${itemId}_${Date.now()}.jpg`;
+        const ref = storage.ref().child(path);
+        await ref.put(pending.blob, {contentType:'image/jpeg'});
+        photoUrl = await ref.getDownloadURL();
+      }
+      items.push({
+        text: row.querySelector('.txt').textContent,
+        status: row.querySelector('.toggle-group').dataset.value || 'unset',
+        note: row.querySelector('.item-note').value.trim(),
+        phase: row.dataset.phase || null,
+        checkedAt: row.dataset.checkedAt || null,
+        checkedBy: row.dataset.checkedBy || null,
+        photoUrl: photoUrl || null
+      });
+    }
+    const doneCount = items.filter(i=>i.status && i.status!=='unset').length;
+    if(doneCount===0){ err.textContent = 'حدد حالة بند واحد على الأقل قبل الحفظ'; if(btn){ btn.disabled=false; btn.textContent='حفظ التقدّم'; } return; }
+    const payload = {
+      type: typeId, date,
+      items, generalNotes: $('clGeneralNotes').value.trim(),
+      submittedBy: state.user.username,
+      submittedAt: firebase.firestore.FieldValue.serverTimestamp()
+    };
+    if(window._clExistingSubmissionId){
+      await db.collection('checklistSubmissions').doc(window._clExistingSubmissionId).update(payload);
+    } else {
+      const ref = await db.collection('checklistSubmissions').add(payload);
+      window._clExistingSubmissionId = ref.id;
+    }
+    const isComplete = doneCount === items.length;
+    $('clOk').textContent = isComplete
+      ? 'تم حفظ التشيك ليست كامل بنجاح'
+      : `تم حفظ التقدّم (${doneCount} من ${items.length} بند) — تقدر تكمل الباقي بعدين النهارده`;
+    setTimeout(()=> renderChecklistFillItems(typeId), 1200);
+  }catch(e){
+    console.error(e);
+    err.textContent = 'حصل خطأ أثناء رفع الصورة أو الحفظ، حاول تاني';
+    if(btn){ btn.disabled = false; btn.textContent = 'حفظ التقدّم'; }
+  }
 }
 /* ============================================================
    سجل التشيك ليست (مجمّع صباحي + مسائي لكل فئة: مدير / نظافة)
@@ -954,6 +1096,7 @@ function openChecklistSubmissionDetail(catId, id){
             ${it.phase ? `<span class="phase-badge">${escapeHtml(phaseLabel(it.phase))}</span>` : ''}
             <span class="txt">${escapeHtml(it.text)}</span>
             ${it.note ? `<div class="note">${escapeHtml(it.note)}</div>` : ''}
+            ${it.photoUrl ? `<div style="margin-top:6px;"><img src="${it.photoUrl}" class="cl-photo-thumb" style="width:72px;height:72px;" onclick="window.open(this.src,'_blank')"></div>` : ''}
             ${(it.checkedBy || timeStr) ? `<div class="cl-meta">${escapeHtml(it.checkedBy||'')}${(it.checkedBy && timeStr) ? ' — ' : ''}${escapeHtml(timeStr)}</div>` : ''}
           </div>
         </div>
@@ -1648,7 +1791,7 @@ async function loadProblemsDashboard(){
       ${CHECKLIST_TYPES.map(t=>`
         <div class="hbar-row">
           <span class="hbar-label">${t.icon} ${escapeHtml(t.label)}</span>
-          <div class="hbar-track"><div class="hbar-fill" style="width:${((byType[t.id]||0)/maxTypeVal*100).toFixed(1)}%; background:${typeColors[t.id]}"></div></div>
+          <div class="hbar-track"><div class="hbar-fill" style="width:${((byType[t.id]||0)/maxTypeVal*100).toFixed(1)}%; background:${typeColors[t.id] || 'var(--viz-seq)'}"></div></div>
           <span class="hbar-value">${byType[t.id]||0}</span>
         </div>
       `).join('')}
@@ -1705,14 +1848,8 @@ function openSettings(){
     <div class="section-title"><h2>⚙️ Settings</h2></div>
     <div class="tiles">
       <div class="tile" onclick="goToScreen(()=>openSettingsEmployees())"><span class="icon">👥</span><div class="label">User Management &amp; Permissions</div></div>
-      ${CHECKLIST_TYPES.filter(ct=> ct.id !== 'eveningManager').map(ct=>{
-        const label = ct.id === 'morningManager' ? 'Manager Checklist' : ct.label;
-        return `
-        <div class="tile" onclick="goToScreen(()=>openSettingsChecklistItems('${ct.id}'))">
-          <span class="icon">${ct.icon}</span><div class="label">${escapeHtml(label)} Items</div>
-        </div>
-      `;}).join('')}
-      <div class="tile" onclick="goToScreen(()=>openSettingsComplaintCategories())"><span class="icon">🗂️</span><div class="label">Complaint Request Types</div></div>
+      <div class="tile" onclick="goToScreen(()=>openSettingsChecklistTypes())"><span class="icon">🗂️</span><div class="label">Checklist Types &amp; Items</div></div>
+      <div class="tile" onclick="goToScreen(()=>openSettingsComplaintCategories())"><span class="icon">📢</span><div class="label">Complaint Request Types</div></div>
       <div class="tile" onclick="downloadFullBackup()"><span class="icon">💾</span><div class="label">Download Backup</div></div>
     </div>
   `;
@@ -1748,6 +1885,7 @@ async function downloadFullBackup(){
         'التشيك ليست': meta ? meta.label : it.type,
         'البند': it.text,
         'الترتيب': it.order||0,
+        'يتطلب صورة؟': it.requiresPhoto ? 'نعم' : 'لا',
         'فعّال؟': it.active===false ? 'لا' : 'نعم'
       };
     });
@@ -1796,6 +1934,93 @@ async function downloadFullBackup(){
   }
 }
 
+/* ---------- إدارة أنواع التشيك ليست (إضافة/تعديل الاسم/حذف) ---------- */
+function openSettingsChecklistTypes(){
+  openInner();
+  $('innerContent').innerHTML = `
+    <div class="section-title"><h2>🗂️ Checklist Types &amp; Items</h2></div>
+    <div class="card">
+      <h3 style="margin-top:0">إضافة تشيك ليست جديد</h3>
+      <div class="btn-row" style="margin-top:0; flex-wrap:wrap;">
+        <input type="text" id="newClTypeLabel" placeholder="اسم التشيك ليست الجديد" style="flex:1; min-width:180px;">
+        <input type="text" id="newClTypeIcon" placeholder="إيموجي" style="max-width:80px;" maxlength="4">
+        <button onclick="addChecklistType()">إضافة</button>
+      </div>
+      <p style="color:var(--muted); font-size:.8rem; margin:8px 0 0;">بعد الإضافة، هيظهر تلقائيًا كتايل في الشاشة الرئيسية للموظفين اللي عندهم صلاحية عليه (من إدارة المستخدمين)، وله سجل مستقل بتاعه.</p>
+    </div>
+    <div class="card"><ul class="manage-list" id="clTypesManageList"></ul></div>
+    <button class="ghost" onclick="history.back()" style="margin-top:16px">‹ رجوع للإعدادات</button>
+  `;
+  renderChecklistTypesManage();
+}
+function renderChecklistTypesManage(){
+  const editingId = window._clTypeEditingId;
+  $('clTypesManageList').innerHTML = CHECKLIST_TYPES.map((t,idx)=>{
+    if(t.id === editingId){
+      return `
+      <li style="flex-wrap:wrap;">
+        <div style="display:flex; gap:8px; flex-wrap:wrap; flex:1; min-width:220px;">
+          <input type="text" id="editClTypeLabel_${t.id}" value="${escapeHtml(t.label)}" style="flex:1; min-width:160px;">
+          <input type="text" id="editClTypeIcon_${t.id}" value="${escapeHtml(t.icon||'')}" style="max-width:70px;" maxlength="4">
+        </div>
+        <button class="small" onclick="saveChecklistTypeEdit('${t.id}')">حفظ</button>
+        <button class="small ghost" onclick="cancelChecklistTypeEdit()">إلغاء</button>
+      </li>`;
+    }
+    return `
+    <li>
+      <span class="txt">${idx+1}. ${escapeHtml(t.icon||'')} ${escapeHtml(t.label)}${t.legacy?' <span style="color:var(--muted);font-size:.75em;">(أساسي)</span>':''}</span>
+      <button class="small ghost" onclick="startChecklistTypeEdit('${t.id}')">✏️ تعديل الاسم</button>
+      <button class="small ghost" onclick="goToScreen(()=>openSettingsChecklistItems('${t.id}'))">📋 بنوده</button>
+      ${!t.legacy ? `<button class="small danger" onclick="deleteChecklistType('${t.id}')">حذف</button>` : ''}
+    </li>`;
+  }).join('') || `<div class="empty-state">لا توجد أنواع تشيك ليست بعد</div>`;
+}
+function startChecklistTypeEdit(id){ window._clTypeEditingId = id; renderChecklistTypesManage(); }
+function cancelChecklistTypeEdit(){ window._clTypeEditingId = null; renderChecklistTypesManage(); }
+async function saveChecklistTypeEdit(id){
+  const labelInput = $(`editClTypeLabel_${id}`);
+  const iconInput = $(`editClTypeIcon_${id}`);
+  const label = labelInput ? labelInput.value.trim() : '';
+  if(!label){ alert('اسم التشيك ليست متقدرش يبقى فاضي'); return; }
+  const icon = (iconInput && iconInput.value.trim()) || '📋';
+  await db.collection('checklistTypes').doc(id).update({ label, icon });
+  window._clTypeEditingId = null;
+  await loadChecklistTypesCache();
+  renderChecklistTypesManage();
+}
+async function addChecklistType(){
+  const labelInput = $('newClTypeLabel');
+  const iconInput = $('newClTypeIcon');
+  const label = labelInput.value.trim();
+  if(!label){ alert('اكتب اسم التشيك ليست الجديد'); return; }
+  const icon = iconInput.value.trim() || '📋';
+  const newId = 'ct_' + Date.now().toString(36) + Math.random().toString(36).slice(2,6);
+  const maxOrder = CHECKLIST_TYPES.reduce((m,t)=>Math.max(m, t.order||0), 0);
+  await db.collection('checklistTypes').doc(newId).set({
+    label, icon, permission: 'checklist_'+newId, category: newId,
+    shiftLabel: label, order: maxOrder+1, legacy:false, active:true
+  });
+  labelInput.value=''; iconInput.value='';
+  await loadChecklistTypesCache();
+  renderChecklistTypesManage();
+  alert('تمت إضافة "'+label+'". دلوقتي أضف بنوده من زرار "📋 بنوده"، وفعّل صلاحية الموظفين عليه من إدارة المستخدمين.');
+}
+async function deleteChecklistType(id){
+  if(!confirm('حذف هذا التشيك ليست نهائيًا؟ هيتم حذف كل بنوده وكل سجلاته السابقة. مفيش رجوع بعد الحذف.')) return;
+  const [itemsSnap, subsSnap] = await Promise.all([
+    db.collection('checklistItems').where('type','==',id).get(),
+    db.collection('checklistSubmissions').where('type','==',id).get()
+  ]);
+  const batch = db.batch();
+  itemsSnap.docs.forEach(d=> batch.delete(d.ref));
+  subsSnap.docs.forEach(d=> batch.delete(d.ref));
+  batch.delete(db.collection('checklistTypes').doc(id));
+  await batch.commit();
+  await loadChecklistTypesCache();
+  renderChecklistTypesManage();
+}
+
 /* ---------- إدارة بنود التشيك ليست ---------- */
 async function openSettingsChecklistItems(typeId){
   const meta = checklistMeta(typeId);
@@ -1812,6 +2037,9 @@ async function openSettingsChecklistItems(typeId){
           <option value="">بدون تصنيف وقت</option>
           ${ITEM_PHASES.map(p=>`<option value="${p.id}">${escapeHtml(p.label)}</option>`).join('')}
         </select>
+        <label style="display:flex; align-items:center; gap:6px; font-size:.85rem; white-space:nowrap;">
+          <input type="checkbox" id="newClItemReqPhoto"> 📷 يتطلب صورة
+        </label>
         <button onclick="addChecklistItem('${typeId}')">إضافة بند</button>
       </div>
     </div>
@@ -1834,6 +2062,9 @@ async function renderChecklistItemsManage(typeId){
             <option value="">بدون تصنيف وقت</option>
             ${ITEM_PHASES.map(p=>`<option value="${p.id}" ${it.phase===p.id?'selected':''}>${escapeHtml(p.label)}</option>`).join('')}
           </select>
+          <label style="display:flex; align-items:center; gap:6px; font-size:.85rem; white-space:nowrap;">
+            <input type="checkbox" id="editClItemReqPhoto_${it.id}" ${it.requiresPhoto?'checked':''}> 📷 يتطلب صورة
+          </label>
         </div>
         <button class="small" onclick="saveChecklistItemEdit('${typeId}','${it.id}')">حفظ</button>
         <button class="small ghost" onclick="cancelChecklistItemEdit('${typeId}')">إلغاء</button>
@@ -1841,7 +2072,7 @@ async function renderChecklistItemsManage(typeId){
     }
     return `
     <li>
-      <span class="txt">${idx+1}. ${it.phase ? `<span class="phase-badge">${escapeHtml(phaseLabel(it.phase))}</span>` : ''}${escapeHtml(it.text)}</span>
+      <span class="txt">${idx+1}. ${it.phase ? `<span class="phase-badge">${escapeHtml(phaseLabel(it.phase))}</span>` : ''}${it.requiresPhoto ? `<span class="phase-badge" style="background:#fdecea;color:#c0392b;">📷 يتطلب صورة</span>` : ''}${escapeHtml(it.text)}</span>
       <button class="small ghost" onclick="startChecklistItemEdit('${typeId}','${it.id}')">✏️ تعديل</button>
       <button class="small ghost" onclick="moveChecklistItem('${typeId}','${it.id}',-1)">▲</button>
       <button class="small ghost" onclick="moveChecklistItem('${typeId}','${it.id}',1)">▼</button>
@@ -1860,10 +2091,12 @@ function cancelChecklistItemEdit(typeId){
 async function saveChecklistItemEdit(typeId, id){
   const textInput = $(`editClItemText_${id}`);
   const phaseSel = $(`editClItemPhase_${id}`);
+  const reqPhotoCb = $(`editClItemReqPhoto_${id}`);
   const text = textInput ? textInput.value.trim() : '';
   if(!text){ alert('نص البند متقدرش يبقى فاضي'); return; }
   const phase = phaseSel ? (phaseSel.value || null) : null;
-  await db.collection('checklistItems').doc(id).update({ text, phase });
+  const requiresPhoto = reqPhotoCb ? reqPhotoCb.checked : false;
+  await db.collection('checklistItems').doc(id).update({ text, phase, requiresPhoto });
   window._clEditingItemId = null;
   renderChecklistItemsManage(typeId);
 }
@@ -1872,10 +2105,13 @@ async function addChecklistItem(typeId){
   if(!text) return;
   const phaseSel = $('newClItemPhase');
   const phase = phaseSel ? (phaseSel.value || null) : null;
+  const reqPhotoCb = $('newClItemReqPhoto');
+  const requiresPhoto = reqPhotoCb ? reqPhotoCb.checked : false;
   const docs = await fetchChecklistItemsRaw(typeId);
   const maxOrder = docs.reduce((m,it)=>Math.max(m, it.order||0), 0);
-  await db.collection('checklistItems').add({ type: checklistItemsWriteType(typeId), text, phase, order: maxOrder+1, active:true });
+  await db.collection('checklistItems').add({ type: checklistItemsWriteType(typeId), text, phase, requiresPhoto, order: maxOrder+1, active:true });
   $('newClItemText').value='';
+  if(reqPhotoCb) reqPhotoCb.checked = false;
   renderChecklistItemsManage(typeId);
 }
 async function deleteChecklistItem(typeId, id){

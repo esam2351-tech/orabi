@@ -120,6 +120,7 @@
   th{background:var(--brand-light); color:var(--brand-dark); font-weight:700; white-space:nowrap;}
   tr:hover td{background:#fffaf6;}
   .table-wrap{overflow-x:auto; border-radius:10px;}
+  .sheet-cell{min-width:110px; padding:7px 9px;}
 
   .badge{padding:3px 10px; border-radius:20px; font-size:.75rem; font-weight:700;}
   .badge.open{background:#fdecea; color:var(--bad);}
@@ -155,6 +156,7 @@
   .cl-meta{font-size:.76rem; color:var(--muted); margin-top:-2px;}
   .cl-photo-row{display:flex; align-items:center; gap:10px; flex-wrap:wrap;}
   .cl-photo-thumb{width:52px; height:52px; border-radius:8px; object-fit:cover; cursor:pointer; border:1px solid var(--border);}
+  .cl-voice-row{display:flex; align-items:center; gap:10px; flex-wrap:wrap;}
 
   .manage-list li{
     display:flex; align-items:center; gap:10px; padding:8px 6px; border-bottom:1px solid var(--border);
@@ -346,7 +348,8 @@ const LEGACY_CHECKLIST_CATEGORIES = [
 ];
 // صلاحيات ثابتة مش مرتبطة بأنواع التشيك ليست
 const FIXED_PERMISSIONS_META = [
-  {key:'customerComplaints', label:'Customer Complaints'}
+  {key:'customerComplaints', label:'Customer Complaints'},
+  {key:'operationsComplaints', label:'Operations Complaints'}
 ];
 
 // دول بيتحمّلوا/يتحدّثوا من Firestore (collection: checklistTypes) عن طريق loadChecklistTypesCache()
@@ -354,13 +357,27 @@ const FIXED_PERMISSIONS_META = [
 let CHECKLIST_TYPES = LEGACY_CHECKLIST_TYPES.slice();
 let CHECKLIST_CATEGORIES = LEGACY_CHECKLIST_CATEGORIES.slice();
 let PERMISSIONS_META = FIXED_PERMISSIONS_META.concat(LEGACY_CHECKLIST_TYPES.map(t=>({key:t.permission, label:t.label})));
+// جداول الإكسيل (collection: sheets) — ميتا خفيفة بس (الاسم/الصلاحية) تكفي لبناء تايلات الداشبورد؛
+// محتوى أي جدول (أعمدة/صفوف) بيتحمّل لما حد يفتحه فعليًا
+let SHEETS_META = [];
+
+// بيبني PERMISSIONS_META من كل مصادر الصلاحيات الديناميكية (تشيك ليست + جداول) — بينادَى بعد أي تحميل/تعديل لأي منهم
+function rebuildPermissionsMeta(){
+  PERMISSIONS_META = FIXED_PERMISSIONS_META
+    .concat(CHECKLIST_TYPES.map(t=>({key:t.permission, label:t.label})))
+    .concat(SHEETS_META.map(s=>({key:s.permission, label:'📊 '+s.name})));
+}
 
 // بيحمّل أنواع التشيك ليست من Firestore، وأول مرة بيزرع الأنواع الأساسية بنفس الـ id القديم
 // عشان بيانات البنود والتسجيلات القديمة تفضل شغالة من غير أي تعديل يدوي
 async function loadChecklistTypesCache(){
   try{
     const snap = await db.collection('checklistTypes').get();
-    if(snap.empty){
+    // "_seeded" مستند علامة بس — بيتسجل أول مرة بس، عشان لو المدير بعدين حذف كل الأنواع (حتى الأساسية)
+    // ما نرجعش نزرعهم تاني من غير قصد في أول تسجيل دخول بعد كده
+    const hasSeededMarker = snap.docs.some(d=>d.id==='_seeded');
+    const typeDocs = snap.docs.filter(d=>d.id!=='_seeded');
+    if(typeDocs.length===0 && !hasSeededMarker){
       const batch = db.batch();
       LEGACY_CHECKLIST_TYPES.forEach((t,idx)=>{
         batch.set(db.collection('checklistTypes').doc(t.id), {
@@ -368,10 +385,11 @@ async function loadChecklistTypesCache(){
           shiftLabel:t.shiftLabel, order:idx, legacy:true, active:true
         });
       });
+      batch.set(db.collection('checklistTypes').doc('_seeded'), {at: firebase.firestore.FieldValue.serverTimestamp()});
       await batch.commit();
       return loadChecklistTypesCache();
     }
-    const docs = snap.docs.map(d=>({id:d.id, ...d.data()}))
+    const docs = typeDocs.map(d=>({id:d.id, ...d.data()}))
       .filter(d=>d.active !== false)
       .sort((a,b)=>(a.order||0)-(b.order||0));
     CHECKLIST_TYPES = docs.map(d=>({
@@ -391,9 +409,23 @@ async function loadChecklistTypesCache(){
       if(!seenCat[t.category]){ seenCat[t.category]=true; customCats.push({id:t.category, label:t.label, icon:t.icon}); }
     });
     CHECKLIST_CATEGORIES = [...LEGACY_CHECKLIST_CATEGORIES, ...customCats];
-    PERMISSIONS_META = FIXED_PERMISSIONS_META.concat(CHECKLIST_TYPES.map(t=>({key:t.permission, label:t.label})));
+    rebuildPermissionsMeta();
   }catch(e){
     console.error('loadChecklistTypesCache failed', e);
+  }
+}
+
+// بيحمّل ميتا جداول الإكسيل (الاسم + الصلاحية بس) من Firestore — بيُستدعى عند تسجيل الدخول وبعد أي إضافة/تعديل/حذف جدول
+async function loadSheetsCache(){
+  try{
+    const snap = await db.collection('sheets').get();
+    SHEETS_META = snap.docs.map(d=>({id:d.id, ...d.data()}))
+      .filter(s=>s.active !== false)
+      .sort((a,b)=>(a.order||0)-(b.order||0))
+      .map(s=>({id:s.id, name:s.name, permission: s.permission || ('sheet_'+s.id), order: s.order||0}));
+    rebuildPermissionsMeta();
+  }catch(e){
+    console.error('loadSheetsCache failed', e);
   }
 }
 
@@ -687,6 +719,7 @@ async function doLogin(){
     if(hash !== data.passwordHash){ err.textContent = 'بيانات الدخول غير صحيحة'; return; }
     state.user = {id:doc.id, username:data.username, role:data.role, permissions:data.permissions||{}};
     await loadChecklistTypesCache();
+    await loadSheetsCache();
     goHome();
     startProblemWatcher();
   }catch(e){
@@ -719,7 +752,12 @@ function enterDashboard(){
     if(typesInCat.some(t=>hasPerm(t.permission))) tiles.push({icon:cat.icon, label:cat.label, fn:()=>openChecklistLog(cat.id)});
   });
   if(hasPerm('customerComplaints')) tiles.push({icon:'📢', label:'Customer Complaints', fn:()=>openComplaints()});
+  if(hasPerm('operationsComplaints')) tiles.push({icon:'🛠️', label:'Operations Complaints', fn:()=>openOpsComplaints()});
+  SHEETS_META.forEach(s=>{
+    if(hasPerm(s.permission)) tiles.push({icon:'📊', label:s.name, fn:()=>openSheetView(s.id)});
+  });
   if(state.user.role === 'admin') tiles.push({icon:'📈', label:'Checklist Problems Dashboard', fn:()=>openProblemsDashboard()});
+  if(state.user.role === 'admin') tiles.push({icon:'📊', label:'Complaints Dashboard', fn:()=>openComplaintsDashboard()});
   if(state.user.role === 'admin') tiles.push({icon:'⚙️', label:'Settings', fn:openSettings});
 
   $('tilesContainer').innerHTML = tiles.map((t,i)=>`
@@ -795,8 +833,14 @@ async function renderChecklistFillItems(typeId){
   const items = await fetchChecklistItems(typeId);
   const existing = await findExistingChecklistSubmission(typeId, date);
   window._clExistingSubmissionId = existing ? existing.id : null;
-  // تصفير أي صور مختارة من رندر سابق (مش محفوظة لسه) عشان ما تتخلطش مع التاريخ/البنود الجديدة
+  // تصفير أي صور/تسجيلات صوتية مختارة من رندر سابق (مش محفوظة لسه) عشان ما تتخلطش مع التاريخ/البنود الجديدة
   window._clPendingPhotos = {};
+  Object.values(window._clVoiceRecording||{}).forEach(st=>{
+    if(st.timerInterval) clearInterval(st.timerInterval);
+    if(st.stream) st.stream.getTracks().forEach(t=>t.stop());
+  });
+  window._clVoiceRecording = {};
+  window._clPendingVoices = {};
 
   const box = $('clDupNotice');
   if(box){
@@ -821,8 +865,9 @@ async function renderChecklistFillItems(typeId){
         const status = saved ? (saved.status || '') : '';
         const metaText = (saved && saved.checkedBy) ? `${status==='bad'?'✘':'✔'} ${escapeHtml(saved.checkedBy)} — ${saved.checkedAt ? escapeHtml(new Date(saved.checkedAt).toLocaleTimeString('ar-EG',{hour:'2-digit',minute:'2-digit'})) : ''}` : '';
         const photoUrl = saved && saved.photoUrl ? saved.photoUrl : '';
+        const voiceUrl = saved && saved.voiceUrl ? saved.voiceUrl : '';
         return `
-        <div class="checklist-item-row" data-id="${it.id}" data-phase="${escapeHtml(it.phase||'')}" data-requires-photo="${it.requiresPhoto?'1':'0'}" data-photo-url="${escapeHtml(photoUrl)}" data-checked-at="${saved&&saved.checkedAt?escapeHtml(saved.checkedAt):''}" data-checked-by="${saved&&saved.checkedBy?escapeHtml(saved.checkedBy):''}">
+        <div class="checklist-item-row" data-id="${it.id}" data-phase="${escapeHtml(it.phase||'')}" data-requires-photo="${it.requiresPhoto?'1':'0'}" data-photo-url="${escapeHtml(photoUrl)}" data-voice-url="${escapeHtml(voiceUrl)}" data-checked-at="${saved&&saved.checkedAt?escapeHtml(saved.checkedAt):''}" data-checked-by="${saved&&saved.checkedBy?escapeHtml(saved.checkedBy):''}">
           ${it.phase ? `<span class="phase-badge">${escapeHtml(phaseLabel(it.phase))}</span>` : ''}
           <span class="txt">${escapeHtml(it.text)}</span>
           <div class="cl-controls">
@@ -833,6 +878,7 @@ async function renderChecklistFillItems(typeId){
             <input type="text" class="item-note" placeholder="ملاحظة (اختياري)" value="${saved&&saved.note?escapeHtml(saved.note):''}">
           </div>
           <div class="cl-photo-row" id="clPhotoRow_${it.id}">${clPhotoRowInnerHtml(it.id, photoUrl, !!it.requiresPhoto)}</div>
+          <div class="cl-voice-row" id="clVoiceRow_${it.id}">${clVoiceRowInnerHtml(it.id, voiceUrl)}</div>
           <div class="cl-meta">${metaText}</div>
         </div>
       `;}).join('') : `<div class="empty-state">لا توجد بنود مضافة لهذا التشيك ليست بعد — أضِفها من الإعدادات</div>`}
@@ -898,6 +944,95 @@ function compressImageFile(file, maxDim, quality){
     reader.readAsDataURL(file);
   });
 }
+
+/* ---------- إرفاق ملاحظة صوتية لأي بند (اختياري، مسجَّلة من مايك الجهاز وبتتخزن كـ base64 جوه نفس مستند التسجيل) ---------- */
+const VOICE_MAX_SECONDS = 30; // حد أقصى صغير عمدًا عشان الحجم يفضل آمن جوه حد الـ1MB بتاع مستند Firestore
+function pickVoiceMimeType(){
+  const candidates = ['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/aac'];
+  if(window.MediaRecorder && MediaRecorder.isTypeSupported){
+    for(const c of candidates){ if(MediaRecorder.isTypeSupported(c)) return c; }
+  }
+  return '';
+}
+function formatVoiceTime(sec){
+  const m = Math.floor(sec/60), s = sec%60;
+  return String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');
+}
+// بيبني الـ HTML الخاص بزرار/مشغّل التسجيل الصوتي لبند معيّن
+function clVoiceRowInnerHtml(itemId, existingUrl){
+  const recState = (window._clVoiceRecording||{})[itemId];
+  if(recState && recState.active){
+    return `<button type="button" class="small danger" onclick="stopVoiceRecording('${itemId}')">⏹ إيقاف (<span id="clVoiceTimer_${itemId}">00:00</span> / ${formatVoiceTime(VOICE_MAX_SECONDS)})</button>`;
+  }
+  const pending = (window._clPendingVoices||{})[itemId];
+  const src = pending || existingUrl || '';
+  return `
+    ${src ? `<audio controls src="${src}" style="height:34px; max-width:220px;"></audio>` : ''}
+    <button type="button" class="small ghost" onclick="startVoiceRecording('${itemId}')">🎤 ${src ? 'إعادة التسجيل' : 'تسجيل ملاحظة صوتية'}</button>
+    ${src ? `<button type="button" class="small ghost" onclick="deleteVoiceNote('${itemId}')">🗑 حذف الصوت</button>` : ''}
+  `;
+}
+async function startVoiceRecording(itemId){
+  if(!navigator.mediaDevices || !window.MediaRecorder){ alert('التسجيل الصوتي مش مدعوم على المتصفح ده'); return; }
+  let stream;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({audio:true});
+  }catch(e){
+    alert('محتاجين إذن الميكروفون عشان تسجل ملاحظة صوتية — اسمح بالإذن من إعدادات المتصفح وحاول تاني');
+    return;
+  }
+  const mimeType = pickVoiceMimeType();
+  let recorder;
+  try{
+    recorder = mimeType ? new MediaRecorder(stream, {mimeType}) : new MediaRecorder(stream);
+  }catch(e){
+    stream.getTracks().forEach(t=>t.stop());
+    alert('حصل خطأ في بدء التسجيل، حاول تاني');
+    return;
+  }
+  const chunks = [];
+  recorder.ondataavailable = e=>{ if(e.data && e.data.size) chunks.push(e.data); };
+  window._clVoiceRecording = window._clVoiceRecording || {};
+  const st = {active:true, seconds:0, recorder, stream};
+  window._clVoiceRecording[itemId] = st;
+  st.timerInterval = setInterval(()=>{
+    st.seconds++;
+    const timerEl = $('clVoiceTimer_'+itemId);
+    if(timerEl) timerEl.textContent = formatVoiceTime(st.seconds);
+    if(st.seconds >= VOICE_MAX_SECONDS) stopVoiceRecording(itemId);
+  }, 1000);
+  recorder.onstop = ()=>{
+    clearInterval(st.timerInterval);
+    stream.getTracks().forEach(t=>t.stop());
+    const blob = new Blob(chunks, {type: mimeType || 'audio/webm'});
+    const reader = new FileReader();
+    reader.onload = ()=>{
+      window._clPendingVoices = window._clPendingVoices || {};
+      window._clPendingVoices[itemId] = reader.result;
+      if(window._clVoiceRecording) delete window._clVoiceRecording[itemId];
+      const row = document.querySelector(`.checklist-item-row[data-id="${itemId}"]`);
+      const box = $('clVoiceRow_'+itemId);
+      if(box) box.innerHTML = clVoiceRowInnerHtml(itemId, row?row.dataset.voiceUrl:'');
+    };
+    reader.readAsDataURL(blob);
+  };
+  recorder.start();
+  const box = $('clVoiceRow_'+itemId);
+  if(box) box.innerHTML = clVoiceRowInnerHtml(itemId, '');
+}
+function stopVoiceRecording(itemId){
+  const st = (window._clVoiceRecording||{})[itemId];
+  if(st && st.recorder && st.recorder.state !== 'inactive') st.recorder.stop();
+}
+function deleteVoiceNote(itemId){
+  if(!confirm('حذف التسجيل الصوتي لهذا البند؟')) return;
+  if(window._clPendingVoices) delete window._clPendingVoices[itemId];
+  const row = document.querySelector(`.checklist-item-row[data-id="${itemId}"]`);
+  if(row) row.dataset.voiceUrl = '';
+  const box = $('clVoiceRow_'+itemId);
+  if(box) box.innerHTML = clVoiceRowInnerHtml(itemId, '');
+}
+
 function toggleClItem(btn, kind){
   const group = btn.parentElement;
   const row = group.closest('.checklist-item-row');
@@ -940,8 +1075,10 @@ async function submitChecklist(typeId){
   try{
     const items = rows.map(row=>{
       const itemId = row.dataset.id;
-      const pending = (window._clPendingPhotos||{})[itemId];
-      const photoUrl = pending || row.dataset.photoUrl || null;
+      const pendingPhoto = (window._clPendingPhotos||{})[itemId];
+      const photoUrl = pendingPhoto || row.dataset.photoUrl || null;
+      const pendingVoice = (window._clPendingVoices||{})[itemId];
+      const voiceUrl = pendingVoice || row.dataset.voiceUrl || null;
       return {
         text: row.querySelector('.txt').textContent,
         status: row.querySelector('.toggle-group').dataset.value || 'unset',
@@ -949,16 +1086,17 @@ async function submitChecklist(typeId){
         phase: row.dataset.phase || null,
         checkedAt: row.dataset.checkedAt || null,
         checkedBy: row.dataset.checkedBy || null,
-        photoUrl: photoUrl || null
+        photoUrl: photoUrl || null,
+        voiceUrl: voiceUrl || null
       };
     });
     const doneCount = items.filter(i=>i.status && i.status!=='unset').length;
     if(doneCount===0){ err.textContent = 'حدد حالة بند واحد على الأقل قبل الحفظ'; if(btn){ btn.disabled=false; btn.textContent='حفظ التقدّم'; } return; }
-    // الصور متخزّنة كنص base64 جوه نفس المستند (مفيش Firebase Storage) — Firestore بيرفض أي مستند أكبر من 1MB،
+    // الصور/التسجيلات الصوتية متخزّنة كنص base64 جوه نفس المستند (مفيش Firebase Storage) — Firestore بيرفض أي مستند أكبر من 1MB،
     // فبنتحقق تقريبيًا الأول عشان نطلع رسالة واضحة بدل ما Firestore يرفض الحفظ فجأة
     const approxSize = JSON.stringify(items).length;
     if(approxSize > 900000){
-      err.textContent = 'إجمالي الصور المرفقة كبير جدًا على الحفظ دفعة واحدة. قلل عدد الصور في نفس الحفظة، أو احفظ التقدّم على مرتين';
+      err.textContent = 'إجمالي الصور/التسجيلات الصوتية المرفقة كبير جدًا على الحفظ دفعة واحدة. قلل عدد المرفقات في نفس الحفظة، أو احفظ التقدّم على مرتين';
       if(btn){ btn.disabled=false; btn.textContent='حفظ التقدّم'; }
       return;
     }
@@ -982,7 +1120,7 @@ async function submitChecklist(typeId){
   }catch(e){
     console.error(e);
     err.textContent = /longer than|exceeds the maximum|too large/i.test(e && e.message || '')
-      ? 'حجم البيانات (الصور) أكبر من المسموح به للحفظ دفعة واحدة. قلل عدد الصور في نفس الحفظة وحاول تاني'
+      ? 'حجم البيانات (الصور/التسجيلات الصوتية) أكبر من المسموح به للحفظ دفعة واحدة. قلل عدد المرفقات في نفس الحفظة وحاول تاني'
       : 'حصل خطأ أثناء الحفظ، حاول تاني';
     if(btn){ btn.disabled = false; btn.textContent = 'حفظ التقدّم'; }
   }
@@ -1096,6 +1234,7 @@ function openChecklistSubmissionDetail(catId, id){
             <span class="txt">${escapeHtml(it.text)}</span>
             ${it.note ? `<div class="note">${escapeHtml(it.note)}</div>` : ''}
             ${it.photoUrl ? `<div style="margin-top:6px;"><img src="${it.photoUrl}" class="cl-photo-thumb" style="width:72px;height:72px;" onclick="window.open(this.src,'_blank')"></div>` : ''}
+            ${it.voiceUrl ? `<div style="margin-top:6px;"><audio controls src="${it.voiceUrl}" style="height:34px; max-width:220px;"></audio></div>` : ''}
             ${(it.checkedBy || timeStr) ? `<div class="cl-meta">${escapeHtml(it.checkedBy||'')}${(it.checkedBy && timeStr) ? ' — ' : ''}${escapeHtml(timeStr)}</div>` : ''}
           </div>
         </div>
@@ -1590,7 +1729,7 @@ async function openComplaintForm(id){
               <option value="">— اختر —</option>
               ${opts.map(o=>`<option value="${escapeHtml(o.text)}" ${val===o.text?'selected':''}>${escapeHtml(o.text)}</option>`).join('')}
             </select>
-            ${!opts.length ? `<p style="color:var(--muted); font-size:.78rem; margin:4px 0 0;">لا توجد خيارات بعد — أضِفها من الإعدادات ‹ Complaint Request Types</p>` : ''}`;
+            ${!opts.length ? `<p style="color:var(--muted); font-size:.78rem; margin:4px 0 0;">لا توجد خيارات بعد — أضِفها من الإعدادات ‹ Complaint Categories</p>` : ''}`;
         }
         return `<label>${escapeHtml(f.label)}</label><input type="text" id="cpF_${f.key}" value="${escapeHtml(val)}">`;
       }).join('')}
@@ -1640,7 +1779,8 @@ async function deleteComplaint(id, fromDetail){
 
 /* ---------- أنواع الطلب في الشكاوى (قائمة يتحكم فيها المدير من الإعدادات) ---------- */
 const COMPLAINT_TAXONOMY_TYPES = [
-  {id:'requestType', label:'نوع الطلب'}
+  {id:'requestType', label:'نوع الطلب (شكاوى العملاء)'},
+  {id:'opsDepartment', label:'القسم/المكان (شكاوى التشغيل)'}
 ];
 async function fetchComplaintTaxonomyRaw(listType){
   const snap = await db.collection('complaintTaxonomy').where('listType','==',listType).get();
@@ -1653,7 +1793,7 @@ async function fetchComplaintTaxonomy(listType){
 function openSettingsComplaintCategories(){
   openInner();
   $('innerContent').innerHTML = `
-    <div class="section-title"><h2>🗂️ Complaint Request Types</h2></div>
+    <div class="section-title"><h2>🗂️ Complaint Categories</h2></div>
     ${COMPLAINT_TAXONOMY_TYPES.map(t=>`
       <div class="card">
         <h3 style="margin-top:0">${escapeHtml(t.label)}</h3>
@@ -1728,6 +1868,336 @@ async function moveComplaintTaxonomyItem(listType, id, dir){
   batch.update(db.collection('complaintTaxonomy').doc(b.id), {order: a.order||0});
   await batch.commit();
   renderComplaintTaxonomyManage(listType);
+}
+
+/* ============================================================
+   شكاوى التشغيل (Operations Complaints)
+   ============================================================ */
+const OPS_COMPLAINT_FIELDS = [
+  {key:'department',    label:'القسم/المكان',  type:'taxonomy', taxType:'opsDepartment'},
+  {key:'problemText',   label:'وصف المشكلة',   type:'textarea'},
+  {key:'resolutionNote',label:'ملاحظات الحل',   type:'textarea'}
+];
+
+async function openOpsComplaints(){
+  openInner();
+  const departments = await fetchComplaintTaxonomy('opsDepartment');
+  window._opsDepartments = departments;
+  const now = new Date();
+  const f = window._opsFilters || {q:'', year:String(now.getFullYear()), month:'', dept:'', status:'all'};
+  window._opsFilters = f;
+  const yearOptions = []; for(let y=now.getFullYear()+1; y>=now.getFullYear()-3; y--) yearOptions.push(y);
+  $('innerContent').innerHTML = `
+    <div class="section-title"><h2>🛠️ شكاوى التشغيل</h2></div>
+    <div class="card" id="opStatsCard" style="margin-bottom:16px"></div>
+    <div class="card" style="margin-bottom:16px">
+      <input type="text" id="opSearch" placeholder="ابحث في وصف المشكلة" value="${escapeHtml(f.q)}" oninput="loadOpsComplaints()">
+      <div class="filters" style="margin:14px 0 0;">
+        <div class="fld"><label>السنة</label>
+          <select id="opYear" onchange="loadOpsComplaints()">
+            <option value="">كل السنين</option>
+            ${yearOptions.map(y=>`<option value="${y}" ${f.year==String(y)?'selected':''}>${y}</option>`).join('')}
+          </select>
+        </div>
+        <div class="fld"><label>الشهر</label>
+          <select id="opMonth" onchange="loadOpsComplaints()">
+            <option value="">كل الشهور</option>
+            ${COMPLAINT_MONTHS.map((m,i)=>`<option value="${i+1}" ${f.month==String(i+1)?'selected':''}>${m}</option>`).join('')}
+          </select>
+        </div>
+        <div class="fld"><label>القسم/المكان</label>
+          <select id="opDeptFilter" onchange="loadOpsComplaints()">
+            <option value="">كل الأقسام</option>
+            ${departments.map(d=>`<option value="${escapeHtml(d.text)}" ${f.dept===d.text?'selected':''}>${escapeHtml(d.text)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="btn-row" id="opStatusTabs"></div>
+      <div class="btn-row">
+        <button class="secondary" onclick="exportOpsComplaintsExcel()">📊 تصدير Excel</button>
+        <button style="background:var(--brand-dark)" onclick="goToScreen(()=>openOpsComplaintForm())">➕ شكوى تشغيل جديدة</button>
+      </div>
+    </div>
+    <div id="opList"><div class="empty-state">جارِ التحميل...</div></div>
+  `;
+  renderOpsStatusTabs();
+  loadOpsComplaints();
+}
+function renderOpsStatusTabs(){
+  const f = window._opsFilters;
+  const tabs = [{id:'all',label:'الكل'},{id:'in_progress',label:'قيد المتابعة'},{id:'resolved',label:'تم الحل'}];
+  $('opStatusTabs').innerHTML = tabs.map(t=>`
+    <button class="${f.status===t.id?'':'secondary'}" style="flex:1" onclick="setOpsStatusFilter('${t.id}')">${t.label}</button>
+  `).join('');
+}
+function setOpsStatusFilter(status){
+  window._opsFilters.status = status;
+  renderOpsStatusTabs();
+  loadOpsComplaints();
+}
+
+async function loadOpsComplaints(){
+  const f = window._opsFilters;
+  f.q = $('opSearch').value.trim();
+  f.year = $('opYear').value;
+  f.month = $('opMonth').value;
+  f.dept = $('opDeptFilter').value;
+
+  const snap = await db.collection('operationsComplaints').get();
+  let rows = snap.docs.map(d=>({id:d.id, ...d.data()}));
+
+  if(f.year) rows = rows.filter(r=> (r.date||'').slice(0,4) === f.year);
+  if(f.month) rows = rows.filter(r=> parseInt((r.date||'').slice(5,7),10) === parseInt(f.month,10));
+  if(f.dept) rows = rows.filter(r=> r.department === f.dept);
+  if(f.status !== 'all') rows = rows.filter(r=> (r.status||'in_progress') === f.status);
+  if(f.q){
+    const q = f.q.toLowerCase();
+    rows = rows.filter(r=> (r.problemText||'').toLowerCase().includes(q));
+  }
+  rows.sort((a,b)=> b.date.localeCompare(a.date));
+
+  window._opsRows = rows;
+  window._opsCache = {};
+  rows.forEach(r=> window._opsCache[r.id] = r);
+
+  const allRows = snap.docs.map(d=>({id:d.id, ...d.data()}));
+  const lateCount = allRows.filter(r=> (r.status||'in_progress')==='in_progress' && daysSince(r.date) >= 7).length;
+  const inProgressCount = allRows.filter(r=> (r.status||'in_progress')==='in_progress').length;
+  $('opStatsCard').innerHTML = `
+    <div class="filters" style="margin:0">
+      <div class="stat-tile" style="flex:1; background:#fdecea;">
+        <div class="stat-value" style="color:var(--bad)">${lateCount}</div>
+        <div class="stat-label">متأخرة (٧ أيام+) ⏰</div>
+      </div>
+      <div class="stat-tile" style="flex:1; background:#fff4de;">
+        <div class="stat-value" style="color:#7a5200">${inProgressCount}</div>
+        <div class="stat-label">قيد المتابعة</div>
+      </div>
+    </div>
+  `;
+
+  const isAdmin = state.user && state.user.role === 'admin';
+  $('opList').innerHTML = rows.length ? rows.map(r=>{
+    const status = r.status || 'in_progress';
+    const isLate = status==='in_progress' && daysSince(r.date) >= 7;
+    return `
+    <div class="cl-card">
+      <div class="cl-card-top">
+        <span class="badge ${status==='resolved'?'closed':'open'}">${status==='resolved'?'تم الحل':'قيد المتابعة'}</span>
+        <h4>${escapeHtml(r.department||'بدون تصنيف')}</h4>
+      </div>
+      <p class="cl-card-sub">${escapeHtml(r.date||'')}${isLate ? ' <span class="badge late">متأخرة</span>' : ''}</p>
+      ${r.problemText ? `<p class="cp-line"><b>المشكلة:</b> ${escapeHtml(r.problemText)}</p>` : ''}
+      ${r.resolutionNote ? `<p class="cp-line"><b>ملاحظات الحل:</b> ${escapeHtml(r.resolutionNote)}</p>` : ''}
+      <p class="cl-card-sub" style="margin-top:8px">سجّلها: ${escapeHtml(r.submittedBy||'')}</p>
+      <div class="btn-row" style="margin-top:10px">
+        <button style="flex:1; background:${status==='resolved'?'#8a8f8c':'var(--ok)'}" onclick="toggleOpsResolved('${r.id}')">${status==='resolved'?'↩ إعادة فتح':'✔ تحديد كمحلولة'}</button>
+      </div>
+      <div class="btn-row">
+        <button class="secondary" style="flex:1" onclick="goToScreen(()=>openOpsComplaintForm('${r.id}'))">✏️ تعديل</button>
+        ${isAdmin ? `<button class="danger" style="flex:1" onclick="deleteOpsComplaint('${r.id}')">🗑️ حذف</button>` : ''}
+      </div>
+    </div>
+  `;}).join('') : `<div class="empty-state">لا توجد شكاوى تشغيل مطابقة</div>`;
+}
+
+async function toggleOpsResolved(id){
+  const r = (window._opsCache||{})[id];
+  if(!r) return;
+  const nowResolved = (r.status||'in_progress') !== 'resolved';
+  const update = { status: nowResolved ? 'resolved' : 'in_progress' };
+  if(nowResolved){ update.resolvedBy = state.user.username; update.resolvedAt = firebase.firestore.FieldValue.serverTimestamp(); }
+  else { update.resolvedBy = null; update.resolvedAt = null; }
+  await db.collection('operationsComplaints').doc(id).update(update);
+  loadOpsComplaints();
+}
+
+function exportOpsComplaintsExcel(){
+  const rows = window._opsRows || [];
+  if(!rows.length){ alert('لا توجد بيانات لتصديرها بالفلاتر الحالية'); return; }
+  downloadExcel(rows.map(r=>({
+    التاريخ: r.date||'',
+    'القسم/المكان': r.department||'',
+    'وصف المشكلة': r.problemText||'',
+    'ملاحظات الحل': r.resolutionNote||'',
+    الحالة: (r.status||'in_progress')==='resolved' ? 'تم الحل' : 'قيد المتابعة',
+    'سجّلها': r.submittedBy||''
+  })), 'شكاوى_التشغيل_'+todayStr()+'.xlsx', 'شكاوى التشغيل');
+}
+
+async function openOpsComplaintForm(id){
+  const editData = id ? (window._opsCache || {})[id] : null;
+  const isEdit = !!editData;
+  const departments = await fetchComplaintTaxonomy('opsDepartment');
+  const taxOptions = {opsDepartment:departments};
+  $('innerContent').innerHTML = `
+    <div class="section-title"><h2>🛠️ ${isEdit ? 'تعديل شكوى التشغيل' : 'شكوى تشغيل جديدة'}</h2></div>
+    <div class="card">
+      <label>التاريخ</label>
+      <input type="date" id="opDate" value="${isEdit ? escapeHtml(editData.date) : todayStr()}" style="max-width:200px">
+      ${OPS_COMPLAINT_FIELDS.map(f=>{
+        const val = isEdit ? (editData[f.key]||'') : '';
+        if(f.type==='textarea') return `<label>${escapeHtml(f.label)}</label><textarea id="opF_${f.key}">${escapeHtml(val)}</textarea>`;
+        if(f.type==='taxonomy'){
+          const opts = taxOptions[f.taxType] || [];
+          return `<label>${escapeHtml(f.label)}</label>
+            <select id="opF_${f.key}">
+              <option value="">— اختر —</option>
+              ${opts.map(o=>`<option value="${escapeHtml(o.text)}" ${val===o.text?'selected':''}>${escapeHtml(o.text)}</option>`).join('')}
+            </select>
+            ${!opts.length ? `<p style="color:var(--muted); font-size:.78rem; margin:4px 0 0;">لا توجد خيارات بعد — أضِفها من الإعدادات ‹ Complaint Categories</p>` : ''}`;
+        }
+        return `<label>${escapeHtml(f.label)}</label><input type="text" id="opF_${f.key}" value="${escapeHtml(val)}">`;
+      }).join('')}
+      <div class="error-msg" id="opError"></div>
+      <div class="ok-msg" id="opOk"></div>
+      <div class="btn-row">
+        <button onclick="saveOpsComplaint('${isEdit?id:''}')">${isEdit?'حفظ التعديلات':'إضافة الشكوى'}</button>
+        <button class="ghost" onclick="history.back()">إلغاء</button>
+        ${isEdit && state.user && state.user.role==='admin' ? `<button class="danger" onclick="deleteOpsComplaint('${id}', true)">🗑️ حذف</button>` : ''}
+      </div>
+    </div>
+  `;
+}
+
+async function saveOpsComplaint(existingId){
+  const date = $('opDate').value;
+  const err = $('opError'); err.textContent='';
+  if(!date){ err.textContent = 'اختار التاريخ'; return; }
+  const payload = { date };
+  OPS_COMPLAINT_FIELDS.forEach(f=>{ payload[f.key] = $('opF_'+f.key).value.trim(); });
+  if(!payload.problemText){ err.textContent = 'اكتب وصف المشكلة على الأقل'; return; }
+  try{
+    if(existingId){
+      payload.updatedBy = state.user.username;
+      payload.updatedAt = firebase.firestore.FieldValue.serverTimestamp();
+      await db.collection('operationsComplaints').doc(existingId).update(payload);
+    } else {
+      payload.status = 'in_progress';
+      payload.submittedBy = state.user.username;
+      payload.submittedAt = firebase.firestore.FieldValue.serverTimestamp();
+      await db.collection('operationsComplaints').add(payload);
+    }
+    $('opOk').textContent = 'تم الحفظ بنجاح';
+    setTimeout(()=> history.back(), 900);
+  }catch(e){
+    console.error(e);
+    err.textContent = 'حصل خطأ أثناء الحفظ، حاول تاني';
+  }
+}
+
+async function deleteOpsComplaint(id, fromDetail){
+  if(!state.user || state.user.role !== 'admin'){ alert('حذف شكاوى التشغيل متاح للمدير فقط'); return; }
+  if(!confirm('متأكد إنك عايز تحذف شكوى التشغيل دي نهائيًا؟ مفيش رجوع بعد الحذف.')) return;
+  await db.collection('operationsComplaints').doc(id).delete();
+  if(fromDetail){ history.back(); } else { loadOpsComplaints(); }
+}
+
+/* ============================================================
+   لوحة الشكاوى — شكاوى العملاء + شكاوى التشغيل مع بعض (للمدير فقط)
+   ============================================================ */
+async function openComplaintsDashboard(){
+  openInner();
+  const saved = window._cpDashFilters || {from: todayStr(), to: todayStr()};
+  $('innerContent').innerHTML = `
+    <div class="section-title"><h2>📊 Complaints Dashboard</h2></div>
+    <div class="filters">
+      <div class="fld"><label>من تاريخ</label><input type="date" id="cpDashFrom" value="${escapeHtml(saved.from)}"></div>
+      <div class="fld"><label>إلى تاريخ</label><input type="date" id="cpDashTo" value="${escapeHtml(saved.to)}"></div>
+      <button onclick="loadComplaintsDashboard()">عرض</button>
+    </div>
+    <div id="cpDashContent"><div class="empty-state">جارِ التحميل...</div></div>
+  `;
+  loadComplaintsDashboard();
+}
+
+async function loadComplaintsDashboard(){
+  let from = $('cpDashFrom').value, to = $('cpDashTo').value;
+  if(!from || !to || from > to){ $('cpDashContent').innerHTML = `<div class="empty-state">حدد فترة صحيحة (من تاريخ قبل إلى تاريخ)</div>`; return; }
+  const spanDays = Math.round((new Date(to) - new Date(from)) / 86400000);
+  if(spanDays > 120){ $('cpDashContent').innerHTML = `<div class="empty-state">من فضلك اختَر فترة 120 يوم أو أقل عشان الرسم البياني يفضل واضح</div>`; return; }
+  window._cpDashFilters = {from, to};
+
+  const [cSnap, oSnap] = await Promise.all([
+    db.collection('complaints').get(),
+    db.collection('operationsComplaints').get()
+  ]);
+  const custRows = cSnap.docs.map(d=>d.data()).filter(r=> r.date >= from && r.date <= to);
+  const opsRows  = oSnap.docs.map(d=>d.data()).filter(r=> r.date >= from && r.date <= to);
+
+  const totalCust = custRows.length, totalOps = opsRows.length;
+  const inProgCount = custRows.filter(r=>(r.status||'in_progress')==='in_progress').length
+                    + opsRows.filter(r=>(r.status||'in_progress')==='in_progress').length;
+  const resolvedCount = (totalCust+totalOps) - inProgCount;
+
+  let html = `
+    <div class="stat-grid">
+      <div class="stat-tile"><div class="stat-value">${totalCust}</div><div class="stat-label">شكاوى عملاء</div></div>
+      <div class="stat-tile"><div class="stat-value">${totalOps}</div><div class="stat-label">شكاوى تشغيل</div></div>
+      <div class="stat-tile"><div class="stat-value" style="color:#7a5200">${inProgCount}</div><div class="stat-label">قيد المتابعة</div></div>
+      <div class="stat-tile"><div class="stat-value" style="color:var(--ok)">${resolvedCount}</div><div class="stat-label">تم الحل</div></div>
+    </div>`;
+
+  const byReqType = {};
+  custRows.forEach(r=>{ const k = r.requestType || 'بدون تصنيف'; byReqType[k] = (byReqType[k]||0)+1; });
+  const reqEntries = Object.entries(byReqType).sort((a,b)=>b[1]-a[1]);
+  const maxReqVal = Math.max(1, ...reqEntries.map(([,v])=>v));
+  html += `
+    <div class="card">
+      <h3 style="margin-top:0">شكاوى العملاء حسب نوع الطلب</h3>
+      ${reqEntries.length ? reqEntries.map(([label,count])=>`
+        <div class="hbar-row">
+          <span class="hbar-label">${escapeHtml(label)}</span>
+          <div class="hbar-track"><div class="hbar-fill" style="width:${(count/maxReqVal*100).toFixed(1)}%; background:var(--viz-blue)"></div></div>
+          <span class="hbar-value">${count}</span>
+        </div>
+      `).join('') : `<div class="empty-state">لا توجد شكاوى عملاء في الفترة دي</div>`}
+    </div>`;
+
+  const byDept = {};
+  opsRows.forEach(r=>{ const k = r.department || 'بدون تصنيف'; byDept[k] = (byDept[k]||0)+1; });
+  const deptEntries = Object.entries(byDept).sort((a,b)=>b[1]-a[1]);
+  const maxDeptVal = Math.max(1, ...deptEntries.map(([,v])=>v));
+  html += `
+    <div class="card">
+      <h3 style="margin-top:0">شكاوى التشغيل حسب القسم/المكان</h3>
+      ${deptEntries.length ? deptEntries.map(([label,count])=>`
+        <div class="hbar-row">
+          <span class="hbar-label">${escapeHtml(label)}</span>
+          <div class="hbar-track"><div class="hbar-fill" style="width:${(count/maxDeptVal*100).toFixed(1)}%; background:var(--viz-orange)"></div></div>
+          <span class="hbar-value">${count}</span>
+        </div>
+      `).join('') : `<div class="empty-state">لا توجد شكاوى تشغيل في الفترة دي</div>`}
+    </div>`;
+
+  const byDate = {};
+  custRows.forEach(r=>{ byDate[r.date] = (byDate[r.date]||0)+1; });
+  opsRows.forEach(r=>{ byDate[r.date] = (byDate[r.date]||0)+1; });
+  const dateKeys = [];
+  { let d = new Date(from); const end = new Date(to);
+    while(d <= end){ dateKeys.push(d.toISOString().slice(0,10)); d.setDate(d.getDate()+1); } }
+  const maxDateVal = Math.max(1, ...dateKeys.map(dk=>byDate[dk]||0));
+  const shortDate = (iso)=>{ const p = iso.split('-'); return `${parseInt(p[2],10)}/${parseInt(p[1],10)}`; };
+  const labelStep = Math.max(1, Math.ceil(dateKeys.length / 8));
+  html += `
+    <div class="card">
+      <h3 style="margin-top:0">كل الشكاوى يوميًا (عملاء + تشغيل)</h3>
+      <div class="trend-sub">عدد الشكاوى المسجلة في كل يوم، من ${escapeHtml(shortDate(dateKeys[0]||from))} إلى ${escapeHtml(shortDate(dateKeys[dateKeys.length-1]||to))}</div>
+      <div class="trend-chart">
+        ${dateKeys.map((dk,i)=>{
+          const v = byDate[dk]||0;
+          const h = Math.max(2, Math.round((v/maxDateVal)*100));
+          const showLabel = (i % labelStep === 0) || i === dateKeys.length - 1;
+          return `<div class="trend-col" title="${escapeHtml(dk)}: ${v} شكوى">
+            <span class="trend-val">${v>0?v:''}</span>
+            <div class="trend-bar"><div class="trend-bar-fill${v===0?' zero':''}" style="height:${h}%"></div></div>
+            <span class="trend-date">${showLabel ? escapeHtml(shortDate(dk)) : ''}</span>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+
+  $('cpDashContent').innerHTML = html;
 }
 
 /* ============================================================
@@ -1848,7 +2318,8 @@ function openSettings(){
     <div class="tiles">
       <div class="tile" onclick="goToScreen(()=>openSettingsEmployees())"><span class="icon">👥</span><div class="label">User Management &amp; Permissions</div></div>
       <div class="tile" onclick="goToScreen(()=>openSettingsChecklistTypes())"><span class="icon">🗂️</span><div class="label">Checklist Types &amp; Items</div></div>
-      <div class="tile" onclick="goToScreen(()=>openSettingsComplaintCategories())"><span class="icon">📢</span><div class="label">Complaint Request Types</div></div>
+      <div class="tile" onclick="goToScreen(()=>openSettingsComplaintCategories())"><span class="icon">📢</span><div class="label">Complaint Categories</div></div>
+      <div class="tile" onclick="goToScreen(()=>openSettingsSheets())"><span class="icon">📊</span><div class="label">Excel Sheets</div></div>
       <div class="tile" onclick="downloadFullBackup()"><span class="icon">💾</span><div class="label">Download Backup</div></div>
     </div>
   `;
@@ -1857,11 +2328,12 @@ function openSettings(){
 /* ---------- نسخة احتياطية شاملة (Excel بعدة شيتات) ---------- */
 async function downloadFullBackup(){
   try{
-    const [usersSnap, itemsSnap, subsSnap, complaintsSnap] = await Promise.all([
+    const [usersSnap, itemsSnap, subsSnap, complaintsSnap, opsComplaintsSnap] = await Promise.all([
       db.collection('users').get(),
       db.collection('checklistItems').get(),
       db.collection('checklistSubmissions').get(),
-      db.collection('complaints').get()
+      db.collection('complaints').get(),
+      db.collection('operationsComplaints').get()
     ]);
 
     const usersRows = usersSnap.docs.map(d=>{
@@ -1921,11 +2393,24 @@ async function downloadFullBackup(){
       };
     }).sort((a,b)=> (b['التاريخ']||'').localeCompare(a['التاريخ']||''));
 
+    const opsComplaintsRows = opsComplaintsSnap.docs.map(d=>{
+      const c = d.data();
+      return {
+        التاريخ: c.date||'',
+        'القسم/المكان': c.department||'',
+        'وصف المشكلة': c.problemText||'',
+        'ملاحظات الحل': c.resolutionNote||'',
+        الحالة: (c.status||'in_progress')==='resolved' ? 'تم الحل' : 'قيد المتابعة',
+        'سجّلها': c.submittedBy||''
+      };
+    }).sort((a,b)=> (b['التاريخ']||'').localeCompare(a['التاريخ']||''));
+
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(usersRows), 'المستخدمين');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(itemsRows), 'بنود التشيك ليست');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(subsRows), 'كل تسجيلات التشيك ليست');
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(complaintsRows), 'شكاوى العملاء');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(opsComplaintsRows), 'شكاوى التشغيل');
     XLSX.writeFile(wb, 'نسخة_احتياطية_عرابي_'+todayStr()+'.xlsx');
   }catch(e){
     console.error(e);
@@ -1971,7 +2456,7 @@ function renderChecklistTypesManage(){
       <span class="txt">${idx+1}. ${escapeHtml(t.icon||'')} ${escapeHtml(t.label)}${t.legacy?' <span style="color:var(--muted);font-size:.75em;">(أساسي)</span>':''}</span>
       <button class="small ghost" onclick="startChecklistTypeEdit('${t.id}')">✏️ تعديل الاسم</button>
       <button class="small ghost" onclick="goToScreen(()=>openSettingsChecklistItems('${t.id}'))">📋 بنوده</button>
-      ${!t.legacy ? `<button class="small danger" onclick="deleteChecklistType('${t.id}')">حذف</button>` : ''}
+      <button class="small danger" onclick="deleteChecklistType('${t.id}')">حذف</button>
     </li>`;
   }).join('') || `<div class="empty-state">لا توجد أنواع تشيك ليست بعد</div>`;
 }
@@ -2006,7 +2491,11 @@ async function addChecklistType(){
   alert('تمت إضافة "'+label+'". دلوقتي أضف بنوده من زرار "📋 بنوده"، وفعّل صلاحية الموظفين عليه من إدارة المستخدمين.');
 }
 async function deleteChecklistType(id){
-  if(!confirm('حذف هذا التشيك ليست نهائيًا؟ هيتم حذف كل بنوده وكل سجلاته السابقة. مفيش رجوع بعد الحذف.')) return;
+  const meta = checklistMeta(id);
+  let msg = 'حذف تشيك ليست "'+(meta?meta.label:id)+'" نهائيًا؟ هيتم حذف كل بنوده وكل سجلاته السابقة. مفيش رجوع بعد الحذف.';
+  // بنود Morning/Evening Manager مشتركة ومخزّنة كلها تحت النوع 'morningManager'، فحذف النوع ده تحديدًا بيمسح البنود من الاتنين
+  if(id === 'morningManager') msg += ' تنبيه: بنود هذا التشيك مشتركة مع Evening Manager Checklist، فحذفه هيمسح البنود من الاتنين (سجلات Evening Manager نفسها هتفضل موجودة لحد ما تتحذف لوحدها).';
+  if(!confirm(msg)) return;
   const [itemsSnap, subsSnap] = await Promise.all([
     db.collection('checklistItems').where('type','==',id).get(),
     db.collection('checklistSubmissions').where('type','==',id).get()
@@ -2130,6 +2619,182 @@ async function moveChecklistItem(typeId, id, dir){
   batch.update(db.collection('checklistItems').doc(b.id), {order: a.order||0});
   await batch.commit();
   renderChecklistItemsManage(typeId);
+}
+
+/* ---------- جداول الإكسيل (إنشاء/تسمية/حذف من الإعدادات + شاشة تعبئة الجدول) ---------- */
+function openSettingsSheets(){
+  openInner();
+  $('innerContent').innerHTML = `
+    <div class="section-title"><h2>📊 Excel Sheets</h2></div>
+    <div class="card">
+      <h3 style="margin-top:0">إنشاء جدول جديد</h3>
+      <label>اسم الجدول</label>
+      <input type="text" id="newSheetName" placeholder="مثلاً: جرد المخزن الأسبوعي">
+      <label style="margin-top:12px;">الأعمدة</label>
+      <div id="newSheetColsWrap">
+        <div class="btn-row" style="margin-top:0;"><input type="text" class="newSheetColInput" placeholder="اسم العمود"></div>
+        <div class="btn-row" style="margin-top:0;"><input type="text" class="newSheetColInput" placeholder="اسم العمود"></div>
+      </div>
+      <button type="button" class="small ghost" style="margin-top:8px;" onclick="addNewSheetColField()">+ عمود</button>
+      <div class="error-msg" id="newSheetError"></div>
+      <div class="btn-row"><button onclick="createSheet()">إنشاء الجدول</button></div>
+      <p style="color:var(--muted); font-size:.8rem; margin:8px 0 0;">بعد الإنشاء، فعّل صلاحية الموظفين اللي هيفتحوا الجدول ده من "إدارة المستخدمين".</p>
+    </div>
+    <div class="card"><ul class="manage-list" id="sheetsManageList"></ul></div>
+    <button class="ghost" onclick="history.back()" style="margin-top:16px">‹ رجوع للإعدادات</button>
+  `;
+  renderSheetsManageList();
+}
+function addNewSheetColField(){
+  const wrap = $('newSheetColsWrap');
+  const div = document.createElement('div');
+  div.className = 'btn-row';
+  div.style.marginTop = '0';
+  div.innerHTML = `<input type="text" class="newSheetColInput" placeholder="اسم العمود">`;
+  wrap.appendChild(div);
+}
+async function createSheet(){
+  const nameInput = $('newSheetName');
+  const name = nameInput.value.trim();
+  const err = $('newSheetError'); err.textContent = '';
+  const colLabels = Array.from(document.querySelectorAll('.newSheetColInput')).map(i=>i.value.trim()).filter(Boolean);
+  if(!name){ err.textContent = 'اكتب اسم الجدول'; return; }
+  if(colLabels.length === 0){ err.textContent = 'ضيف عمود واحد على الأقل'; return; }
+  const columns = colLabels.map((label,idx)=>({id:'c'+idx+'_'+Date.now().toString(36), label}));
+  const maxOrder = SHEETS_META.reduce((m,s)=>Math.max(m, s.order||0), 0);
+  const newId = 'sh_' + Date.now().toString(36) + Math.random().toString(36).slice(2,6);
+  await db.collection('sheets').doc(newId).set({
+    name, columns, rows: [], order: maxOrder+1,
+    permission: 'sheet_'+newId, active:true,
+    createdBy: state.user.username, createdAt: firebase.firestore.FieldValue.serverTimestamp()
+  });
+  nameInput.value='';
+  document.querySelectorAll('.newSheetColInput').forEach(i=>i.value='');
+  await loadSheetsCache();
+  renderSheetsManageList();
+  alert('تم إنشاء جدول "'+name+'". دلوقتي فعّل صلاحية الموظفين عليه من إدارة المستخدمين، وادخل عليه من زرار "فتح" عشان تبدأ تضيف صفوف.');
+}
+function renderSheetsManageList(){
+  const editingId = window._sheetEditingId;
+  $('sheetsManageList').innerHTML = SHEETS_META.length ? SHEETS_META.map((s,idx)=>{
+    if(s.id === editingId){
+      return `
+      <li style="flex-wrap:wrap;">
+        <input type="text" id="editSheetName_${s.id}" value="${escapeHtml(s.name)}" style="flex:1; min-width:160px;">
+        <button class="small" onclick="saveSheetNameEdit('${s.id}')">حفظ</button>
+        <button class="small ghost" onclick="cancelSheetNameEdit()">إلغاء</button>
+      </li>`;
+    }
+    return `
+    <li>
+      <span class="txt">${idx+1}. 📊 ${escapeHtml(s.name)}</span>
+      <button class="small ghost" onclick="startSheetNameEdit('${s.id}')">✏️ تعديل الاسم</button>
+      <button class="small ghost" onclick="goToScreen(()=>openSheetView('${s.id}'))">فتح</button>
+      <button class="small danger" onclick="deleteSheet('${s.id}')">حذف</button>
+    </li>`;
+  }).join('') : `<div class="empty-state">لا توجد جداول بعد</div>`;
+}
+function startSheetNameEdit(id){ window._sheetEditingId = id; renderSheetsManageList(); }
+function cancelSheetNameEdit(){ window._sheetEditingId = null; renderSheetsManageList(); }
+async function saveSheetNameEdit(id){
+  const input = $(`editSheetName_${id}`);
+  const name = input ? input.value.trim() : '';
+  if(!name){ alert('اسم الجدول متقدرش يبقى فاضي'); return; }
+  await db.collection('sheets').doc(id).update({ name });
+  window._sheetEditingId = null;
+  await loadSheetsCache();
+  renderSheetsManageList();
+}
+async function deleteSheet(id){
+  if(!confirm('حذف هذا الجدول نهائيًا بكل بياناته؟ مفيش رجوع بعد الحذف.')) return;
+  await db.collection('sheets').doc(id).delete();
+  await loadSheetsCache();
+  renderSheetsManageList();
+}
+
+/* ---------- شاشة فتح/تعبئة جدول إكسيل ---------- */
+async function openSheetView(sheetId){
+  openInner();
+  $('innerContent').innerHTML = `<div class="section-title"><h2>📊 …</h2></div><div class="empty-state">جارِ التحميل...</div>`;
+  await renderSheetView(sheetId);
+}
+async function renderSheetView(sheetId){
+  const doc = await db.collection('sheets').doc(sheetId).get();
+  if(!doc.exists){ $('innerContent').innerHTML = `<div class="empty-state">الجدول ده مش موجود (ممكن يكون اتحذف)</div>`; return; }
+  const sheet = {id:doc.id, ...doc.data()};
+  sheet.columns = sheet.columns || [];
+  sheet.rows = sheet.rows || [];
+  window._sheetCurrentData = sheet;
+  const updatedTime = (sheet.updatedAt && sheet.updatedAt.toDate) ? sheet.updatedAt.toDate().toLocaleString('ar-EG',{dateStyle:'short', timeStyle:'short'}) : '';
+  $('innerContent').innerHTML = `
+    <div class="section-title"><h2>📊 ${escapeHtml(sheet.name)}</h2></div>
+    <div class="card" style="margin-bottom:12px;">
+      <div class="btn-row" style="margin-top:0; flex-wrap:wrap;">
+        <button type="button" class="secondary" onclick="addSheetRow()">+ إضافة صف</button>
+        <button type="button" class="secondary" onclick="exportSheetExcel()">📊 تصدير Excel</button>
+        <button type="button" onclick="saveSheet()">💾 حفظ</button>
+      </div>
+      ${sheet.updatedBy ? `<p style="margin:8px 0 0; color:var(--muted); font-size:.8rem;">آخر تحديث: ${escapeHtml(sheet.updatedBy)}${updatedTime?(' — '+escapeHtml(updatedTime)):''}</p>` : ''}
+      <div class="error-msg" id="sheetError"></div>
+      <div class="ok-msg" id="sheetOk"></div>
+    </div>
+    <div class="card table-wrap">
+      <table>
+        <thead><tr>${sheet.columns.map(c=>`<th>${escapeHtml(c.label)}</th>`).join('')}<th></th></tr></thead>
+        <tbody id="sheetTbody"></tbody>
+      </table>
+    </div>
+    <button class="ghost" onclick="history.back()" style="margin-top:16px">‹ رجوع</button>
+  `;
+  renderSheetRows();
+}
+function renderSheetRows(){
+  const sheet = window._sheetCurrentData;
+  $('sheetTbody').innerHTML = sheet.rows.length ? sheet.rows.map((row,ridx)=>`
+    <tr data-row-id="${escapeHtml(row.id)}">
+      ${sheet.columns.map(c=>`<td><input type="text" class="sheet-cell" data-col="${escapeHtml(c.id)}" value="${escapeHtml((row.cells && row.cells[c.id]) || '')}"></td>`).join('')}
+      <td><button type="button" class="small danger" onclick="deleteSheetRow(${ridx})">🗑</button></td>
+    </tr>
+  `).join('') : `<tr><td colspan="${sheet.columns.length+1}"><div class="empty-state">لا توجد صفوف بعد — دوس "+ إضافة صف"</div></td></tr>`;
+}
+// إضافة/حذف صف بيتعامل مع النسخة المحمّلة في الذاكرة بس (محتاج "💾 حفظ" بعدين عشان يتخزن فعليًا)
+function addSheetRow(){
+  const sheet = window._sheetCurrentData;
+  sheet.rows.push({id: 'r'+Date.now().toString(36)+Math.random().toString(36).slice(2,6), cells:{}});
+  renderSheetRows();
+}
+function deleteSheetRow(idx){
+  if(!confirm('حذف هذا الصف؟ (محتاج تدوس "حفظ" بعدين عشان الحذف يتثبّت)')) return;
+  window._sheetCurrentData.rows.splice(idx,1);
+  renderSheetRows();
+}
+async function saveSheet(){
+  const sheet = window._sheetCurrentData;
+  const err = $('sheetError'); err.textContent=''; $('sheetOk').textContent='';
+  const rows = Array.from(document.querySelectorAll('#sheetTbody tr[data-row-id]')).map(tr=>{
+    const cells = {};
+    tr.querySelectorAll('.sheet-cell').forEach(inp=>{ cells[inp.dataset.col] = inp.value; });
+    return {id: tr.dataset.rowId, cells};
+  });
+  try{
+    await db.collection('sheets').doc(sheet.id).update({
+      rows, updatedBy: state.user.username, updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+    sheet.rows = rows;
+    $('sheetOk').textContent = 'تم الحفظ بنجاح';
+  }catch(e){
+    console.error(e);
+    err.textContent = 'حصل خطأ أثناء الحفظ، حاول تاني';
+  }
+}
+function exportSheetExcel(){
+  const sheet = window._sheetCurrentData;
+  const rows = sheet.rows.map(row=>{
+    const obj = {};
+    sheet.columns.forEach(c=>{ obj[c.label] = (row.cells && row.cells[c.id]) || ''; });
+    return obj;
+  });
+  downloadExcel(rows, (sheet.name||'جدول').replace(/\s+/g,'_')+'.xlsx', (sheet.name||'الجدول').slice(0,31));
 }
 
 /* ---------- إدارة المستخدمين والصلاحيات ---------- */
